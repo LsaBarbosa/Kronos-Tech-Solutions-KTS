@@ -28,6 +28,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.io.ByteArrayInputStream;
+import java.util.Comparator;
 import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
@@ -44,6 +45,8 @@ import com.kts.kronos.application.port.out.provider.FaceRecognitionProvider.Face
 @RequiredArgsConstructor
 @Transactional
 public class TerminalCheckinService implements TerminalCheckinUseCase {
+
+    private static final float MIN_FACE_MATCH_SEPARATION = 5.0f;
 
     private final BiometricProtectionService biometricProtectionService;
     private final FaceRecognitionProvider faceRecognitionProvider;
@@ -119,11 +122,13 @@ public class TerminalCheckinService implements TerminalCheckinUseCase {
                     auditService.registerSecurity(
                             AuditAction.AUTH_FACE_LOGIN_SUCCESS,
                             user.userId(),
-                            user.employeeId(),
+                            resolution.employeeId(),
                             "MEDIUM",
                             "USER",
                             user.userId().toString(),
-                            "method=terminal_checkin action=" + actionResponse.actionType(),
+                            "method=terminal_checkin action=" + actionResponse.actionType()
+                                    + " targetEmployeeId=" + resolution.employeeId()
+                                    + " companyId=" + resolution.companyId(),
                             ipAddress,
                             userAgent
                     );
@@ -154,33 +159,43 @@ public class TerminalCheckinService implements TerminalCheckinUseCase {
 
     private record ResolvedTerminalUser(User user, TerminalResolution resolution) {}
 
+    private record FaceMatchUser(User user, float similarity) {}
+
     private record NearbyTerminalTarget(TerminalResolution resolution, double distanceMeters) {}
 
     private Optional<ResolvedTerminalUser> resolveUserAndTerminalTarget(
             List<FaceMatchCandidate> faceMatches, double latitude, double longitude) {
-        ResolvedTerminalUser fallback = null;
-        double nearestDistance = Double.MAX_VALUE;
+        var rankedMatches = faceMatches.stream()
+                .map(match -> userProvider.findByEmployeeId(match.employeeId())
+                        .filter(User::active)
+                        .map(user -> new FaceMatchUser(user, match.similarity())))
+                .flatMap(Optional::stream)
+                .sorted(Comparator.comparingDouble(FaceMatchUser::similarity).reversed())
+                .toList();
 
-        for (var faceMatch : faceMatches) {
-            var userOpt = userProvider.findByEmployeeId(faceMatch.employeeId());
-            if (userOpt.isEmpty() || !userOpt.get().active()) {
-                continue;
-            }
+        if (rankedMatches.isEmpty()) return Optional.empty();
 
-            var user = userOpt.get();
-            if (fallback == null) {
-                fallback = new ResolvedTerminalUser(user,
-                        resolveTerminalTargetFallback(user.employeeId(), user.role().name()));
-            }
-
-            var nearby = resolveNearbyTerminalTarget(user.userId(), user.employeeId(), user.role().name(), latitude, longitude);
-            if (nearby.isPresent() && nearby.get().distanceMeters() < nearestDistance) {
-                nearestDistance = nearby.get().distanceMeters();
-                fallback = new ResolvedTerminalUser(user, nearby.get().resolution());
+        var bestMatch = rankedMatches.getFirst();
+        if (rankedMatches.size() > 1) {
+            var scoreGap = bestMatch.similarity() - rankedMatches.get(1).similarity();
+            if (scoreGap < MIN_FACE_MATCH_SEPARATION) {
+                log.warn("event=terminal_checkin_identity result=rejected reason=ambiguous_face_candidates candidate_count={} score_gap={}",
+                        rankedMatches.size(), scoreGap);
+                return Optional.empty();
             }
         }
 
-        return Optional.ofNullable(fallback);
+        // Face similarity identifies the person first. Geolocation only selects
+        // among that person's authorized company profiles; it must never replace
+        // a stronger face candidate with another nearby user's identity.
+        var user = bestMatch.user();
+        var resolution = resolveNearbyTerminalTarget(
+                user.userId(), user.employeeId(), user.role().name(), latitude, longitude)
+                .map(NearbyTerminalTarget::resolution)
+                .orElseGet(() -> resolveTerminalTargetFallback(user.employeeId(), user.role().name()));
+
+        log.info("event=terminal_checkin_identity result=selected companyId={}", resolution.companyId());
+        return Optional.of(new ResolvedTerminalUser(user, resolution));
     }
 
     private Optional<NearbyTerminalTarget> resolveNearbyTerminalTarget(
